@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hand Visual Synth</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; font-family: 'Courier New', monospace; color: #fff; }
+  canvas { display: block; position: fixed; top: 0; left: 0; z-index: 1; }
+  #ui {
+    position: fixed; bottom: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: flex-end;
+    padding: 20px 28px; z-index: 20; pointer-events: none;
+  }
+  .param-block { display: flex; flex-direction: column; gap: 6px; }
+  .param-label { font-size: 9px; letter-spacing: 3px; text-transform: uppercase; color: rgba(255,255,255,0.35); }
+  .param-value { font-size: 28px; font-weight: 100; letter-spacing: -1px; color: rgba(255,255,255,0.85); }
+  .param-bar { width: 120px; height: 2px; background: rgba(255,255,255,0.1); }
+  .param-fill { height: 100%; background: #fff; transition: width 0.08s linear; }
+  #status {
+    position: fixed; top: 20px; left: 50%; transform: translateX(-50%);
+    font-size: 10px; letter-spacing: 4px; text-transform: uppercase;
+    color: rgba(255,255,255,0.5); z-index: 30;
+  }
+  #mode-indicator {
+    position: fixed; top: 20px; right: 28px;
+    font-size: 9px; letter-spacing: 3px; text-transform: uppercase;
+    color: rgba(255,255,255,0.25); z-index: 30;
+  }
+  .mode-dot {
+    display: inline-block; width: 5px; height: 5px; border-radius: 50%;
+    background: #fff; margin-right: 8px; opacity: 0.3;
+  }
+  .mode-dot.on { opacity: 1; animation: pulse 1.5s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{opacity:1}50%{opacity:0.3} }
+  #hint {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    text-align: center; z-index: 30; pointer-events: none;
+  }
+  #hint h1 { font-size: 11px; letter-spacing: 8px; font-weight: 400; color: rgba(255,255,255,0.5); margin-bottom: 12px; }
+  #hint p  { font-size: 9px; letter-spacing: 3px; color: rgba(255,255,255,0.2); }
+  #hint.hidden { display: none; }
+  #webcam {
+    position: fixed; bottom: 80px; right: 20px;
+    width: 160px; height: 120px; opacity: 0.15;
+    border: 1px solid rgba(255,255,255,0.1);
+    transform: scaleX(-1); z-index: 5; border-radius: 4px; object-fit: cover;
+  }
+  #debug {
+    position: fixed; top: 50px; left: 20px;
+    font-size: 9px; letter-spacing: 1px; color: rgba(255,255,255,0.35);
+    z-index: 30; line-height: 1.8; max-width: 500px;
+  }
+</style>
+</head>
+<body>
+
+<video id="webcam" autoplay playsinline muted></video>
+
+<div id="status">loading…</div>
+<div id="mode-indicator"><span class="mode-dot" id="track-dot"></span>tracking</div>
+<div id="debug"></div>
+
+<div id="hint">
+  <h1>hand visual synth</h1>
+  <p>raise hands · spread fingers to bloom · tilt to rotate</p>
+</div>
+
+<div id="ui">
+  <div class="param-block">
+    <div class="param-label">spread</div>
+    <div class="param-value" id="val-spread">0.00</div>
+    <div class="param-bar"><div class="param-fill" id="bar-spread" style="width:0%"></div></div>
+  </div>
+  <div class="param-block" style="align-items:center">
+    <div class="param-label">height</div>
+    <div class="param-value" id="val-height">0.00</div>
+    <div class="param-bar"><div class="param-fill" id="bar-height" style="width:0%"></div></div>
+  </div>
+  <div class="param-block" style="align-items:flex-end">
+    <div class="param-label">tilt</div>
+    <div class="param-value" id="val-tilt">0.00</div>
+    <div class="param-bar"><div class="param-fill" id="bar-tilt" style="width:0%"></div></div>
+  </div>
+</div>
+
+<script>
+const statusEl = document.getElementById('status');
+const debugEl  = document.getElementById('debug');
+const videoEl  = document.getElementById('webcam');
+
+function setStatus(msg) { statusEl.textContent = msg; }
+function dbg(msg) { debugEl.innerHTML += msg + '<br>'; console.log('[synth]', msg); }
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src; s.crossOrigin = 'anonymous';
+    s.onload  = () => { dbg('✓ ' + src.split('/').pop().split('?')[0]); resolve(); };
+    s.onerror = () => reject(new Error('Failed: ' + src));
+    document.head.appendChild(s);
+  });
+}
+
+let handData = { spread:0, height:0, tilt:0, cx:0.5, cy:0.5, detected:false };
+let smoothed = { spread:0, height:0, tilt:0, cx:0.5, cy:0.5 };
+let hintHidden = false;
+const SMOOTH = 0.12;
+function lerp(a,b,t){ return a+(b-a)*t; }
+
+async function boot() {
+  try {
+    // MediaPipe hands directly — no TF.js model downloading needed
+    setStatus('loading mediapipe…');
+    await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js');
+    await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js');
+    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.0/p5.min.js');
+    dbg('all scripts loaded');
+
+    setStatus('starting camera…');
+    await startMediaPipe();
+
+  } catch(e) {
+    dbg('boot error: ' + e.message);
+    setStatus('error — mouse mode');
+    enableMouseFallback();
+    if (typeof p5 !== 'undefined') startSketch();
+  }
+}
+
+async function startMediaPipe() {
+  try {
+    // Get camera stream first
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 480, facingMode: 'user' }
+    });
+    videoEl.srcObject = stream;
+    await new Promise((res, rej) => {
+      videoEl.onloadedmetadata = res;
+      setTimeout(() => rej(new Error('video timeout')), 8000);
+    });
+    await videoEl.play();
+    dbg('camera: ' + videoEl.videoWidth + 'x' + videoEl.videoHeight);
+
+    // Init MediaPipe Hands
+    setStatus('building detector…');
+    const hands = new Hands({
+      locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 2,
+      modelComplexity: 0,       // 0 = lite, faster
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.5
+    });
+
+    hands.onResults(onResults);
+
+    // Use MediaPipe's camera utility to feed frames
+    const camera = new Camera(videoEl, {
+      onFrame: async () => { await hands.send({ image: videoEl }); },
+      width: 640, height: 480
+    });
+
+    await camera.start();
+    dbg('mediapipe: running ✓');
+    setStatus('tracking');
+    startSketch();
+
+  } catch(e) {
+    dbg('mediapipe error: ' + e.message);
+    setStatus('no camera — mouse mode');
+    enableMouseFallback();
+    startSketch();
+  }
+}
+
+function onResults(results) {
+  if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+    handData.detected = false;
+    document.getElementById('track-dot').classList.remove('on');
+    return;
+  }
+
+  handData.detected = true;
+  document.getElementById('track-dot').classList.add('on');
+  if (!hintHidden) { document.getElementById('hint').classList.add('hidden'); hintHidden = true; }
+
+  let ts=0, th=0, tt=0, tcx=0, tcy=0;
+
+  results.multiHandLandmarks.forEach(landmarks => {
+    // MediaPipe landmark coords are already normalised 0–1
+    const wrist     = landmarks[0];
+    const thumbTip  = landmarks[4];
+    const middleTip = landmarks[12];
+    const pinkyTip  = landmarks[20];
+
+    const spread = Math.hypot(thumbTip.x - pinkyTip.x, thumbTip.y - pinkyTip.y);
+    ts  += Math.min(spread * 2.5, 1);
+    th  += 1 - wrist.y;   // y=0 is top, invert so raising hand = higher value
+    const angle = Math.atan2(middleTip.y - wrist.y, middleTip.x - wrist.x);
+    tt  += (angle + Math.PI) / (2 * Math.PI);
+    // Flip x because camera is mirrored
+    tcx += 1 - wrist.x;
+    tcy += wrist.y;
+  });
+
+  const n = results.multiHandLandmarks.length;
+  handData.spread = ts/n; handData.height = th/n;
+  handData.tilt   = tt/n; handData.cx = tcx/n; handData.cy = tcy/n;
+}
+
+function enableMouseFallback() {
+  document.addEventListener('mousemove', e => {
+    handData.detected = true;
+    handData.cx = e.clientX/window.innerWidth; handData.cy = e.clientY/window.innerHeight;
+    handData.height = 1-handData.cy; handData.spread = handData.cx; handData.tilt = handData.cy;
+    if (!hintHidden) { document.getElementById('hint').classList.add('hidden'); hintHidden = true; }
+  });
+}
+
+function startSketch() {
+  new p5(function(p) {
+    let t=0, particles=[], rings=[];
+    const palettes=[
+      ['#ffffff','#ccccff','#8888ff'],
+      ['#ffffff','#ffccaa','#ff8855'],
+      ['#aaffee','#ffffff','#55ffcc'],
+      ['#ffaacc','#ffffff','#ff55aa'],
+    ];
+    let palette=palettes[0], palIndex=0, lastPalSwitch=0;
+
+    class Particle {
+      constructor(x,y,angle,speed,life,col){
+        this.x=x;this.y=y;this.vx=Math.cos(angle)*speed;this.vy=Math.sin(angle)*speed;
+        this.life=life;this.maxLife=life;this.col=col;this.size=p.random(1,4);
+      }
+      update(){this.x+=this.vx;this.y+=this.vy;this.vx*=0.97;this.vy*=0.97;this.life--;}
+      draw(){const c=p.color(this.col);c.setAlpha((this.life/this.maxLife)*200);p.noStroke();p.fill(c);p.ellipse(this.x,this.y,this.size);}
+      dead(){return this.life<=0;}
+    }
+    class Ring {
+      constructor(x,y,col){this.x=x;this.y=y;this.r=0;this.maxR=p.random(80,200);this.col=col;this.alive=true;}
+      update(){this.r+=2.5;if(this.r>this.maxR)this.alive=false;}
+      draw(){const c=p.color(this.col);c.setAlpha((1-this.r/this.maxR)*150);p.noFill();p.stroke(c);p.strokeWeight(1);p.ellipse(this.x,this.y,this.r*2);}
+    }
+
+    p.setup=function(){p.createCanvas(window.innerWidth,window.innerHeight);p.colorMode(p.RGB,255,255,255,255);};
+    p.windowResized=function(){p.resizeCanvas(window.innerWidth,window.innerHeight);};
+
+    p.draw=function(){
+      t+=0.016;
+      if(handData.detected){
+        smoothed.spread=lerp(smoothed.spread,handData.spread,SMOOTH);
+        smoothed.height=lerp(smoothed.height,handData.height,SMOOTH);
+        smoothed.tilt=lerp(smoothed.tilt,handData.tilt,SMOOTH);
+        smoothed.cx=lerp(smoothed.cx,handData.cx,SMOOTH);
+        smoothed.cy=lerp(smoothed.cy,handData.cy,SMOOTH);
+      }
+      document.getElementById('val-spread').textContent=smoothed.spread.toFixed(2);
+      document.getElementById('val-height').textContent=smoothed.height.toFixed(2);
+      document.getElementById('val-tilt').textContent=smoothed.tilt.toFixed(2);
+      document.getElementById('bar-spread').style.width=(smoothed.spread*100)+'%';
+      document.getElementById('bar-height').style.width=(smoothed.height*100)+'%';
+      document.getElementById('bar-tilt').style.width=(smoothed.tilt*100)+'%';
+
+      p.background(0,0,0,p.map(smoothed.height,0,1,30,5));
+      const cx=smoothed.cx*p.width, cy=smoothed.cy*p.height;
+
+      if(t-lastPalSwitch>3&&Math.abs(smoothed.tilt-0.5)>0.45){
+        palIndex=(palIndex+1)%palettes.length;palette=palettes[palIndex];
+        lastPalSwitch=t;rings.push(new Ring(cx,cy,palette[0]));
+      }
+
+      const petalCount=Math.floor(p.map(smoothed.spread,0,1,3,16));
+      const radius=p.map(smoothed.spread,0,1,20,280);
+      const rotSpeed=p.map(smoothed.tilt,0,1,-2,2);
+      const brightness=p.map(smoothed.height,0,1,60,255);
+
+      p.push();p.translate(cx,cy);p.rotate(t*rotSpeed);
+      for(let layer=0;layer<3;layer++){
+        const r=radius*(1-layer*0.25);
+        const col=p.color(palette[layer]||palette[0]);col.setAlpha(brightness*(1-layer*0.3));
+        p.stroke(col);p.strokeWeight(1-layer*0.2);p.noFill();
+        p.beginShape();
+        for(let a=0;a<=p.TWO_PI;a+=0.02){
+          const petal=1+smoothed.spread*0.8*Math.cos(petalCount*a);
+          p.vertex(r*petal*Math.cos(a),r*petal*Math.sin(a));
+        }
+        p.endShape(p.CLOSE);
+      }
+      p.pop();
+
+      const orbitCount=Math.floor(p.map(smoothed.spread,0,1,0,12));
+      for(let i=0;i<orbitCount;i++){
+        const angle=(i/orbitCount)*p.TWO_PI+t*rotSpeed*0.5;
+        const ox=cx+Math.cos(angle)*radius*1.2, oy=cy+Math.sin(angle)*radius*1.2;
+        const c=p.color(palette[i%palette.length]);c.setAlpha(brightness*0.8);
+        p.noStroke();p.fill(c);p.ellipse(ox,oy,4,4);
+      }
+
+      if(smoothed.spread>0.6&&handData.detected){
+        const count=Math.floor(p.map(smoothed.spread,0.6,1,0,4));
+        for(let i=0;i<count;i++)
+          particles.push(new Particle(cx,cy,p.random(p.TWO_PI),p.random(1,4)*smoothed.spread,p.random(40,80),palette[p.floor(p.random(palette.length))]));
+      }
+
+      if(smoothed.height>0.5){
+        const la=p.map(smoothed.height,0.5,1,0,60);
+        p.stroke(255,255,255,la);p.strokeWeight(0.5);
+        for(let i=0;i<=8;i++){
+          const x=(i/8)*p.width;
+          p.line(x,0,x+Math.sin(t*0.8+i*0.4)*smoothed.height*40,p.height);
+        }
+      }
+
+      particles=particles.filter(pt=>{pt.update();pt.draw();return!pt.dead();});
+      rings=rings.filter(r=>{r.update();r.draw();return r.alive;});
+
+      if(handData.detected){
+        const g=p.drawingContext;
+        const grd=g.createRadialGradient(cx,cy,0,cx,cy,radius*0.6);
+        grd.addColorStop(0,palette[0]+'18');grd.addColorStop(1,'transparent');
+        g.fillStyle=grd;g.beginPath();g.arc(cx,cy,radius*0.6,0,Math.PI*2);g.fill();
+      }
+    };
+  });
+}
+
+boot();
+</script>
+
+</body>
+</html>
